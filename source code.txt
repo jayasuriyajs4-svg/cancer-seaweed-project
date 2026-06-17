@@ -1,0 +1,117 @@
+ # QSAR Pipeline: RDKit Descriptors + Docking Scores (Fixed)
+
+!pip install rdkit
+
+import pandas as pd
+import numpy as np
+from rdkit import Chem
+from rdkit.Chem import Descriptors
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import r2_score, mean_squared_error
+
+
+# Step 0: Load compounds
+# CSV must have: COMPOUND ID, nor_smiles, BINDING SCORE
+data_df = pd.read_csv("/content/dock_smi.csv")
+
+# Print columns to debug KeyError
+print("Columns in data_df after loading:", data_df.columns.tolist())
+
+# Strip quotes from SMILES
+data_df['nor_smiles'] = data_df['nor_smiles'].str.replace('"','').str.strip()
+
+# --------------------------
+# Step 1: Calculate RDKit descriptors
+# --------------------------
+descriptor_list = [desc[0] for desc in Descriptors._descList]  # ~200 descriptors
+
+def calc_descriptors(smiles):
+    # Ensure SMILES is a string before passing to RDKit
+    if not isinstance(smiles, str):
+        return None  # mark invalid SMILES
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None  # mark invalid SMILES
+    return [desc[1](mol) for desc in Descriptors._descList]
+
+descript_values = data_df['nor_smiles'].apply(calc_descriptors)
+
+# Keep only valid SMILES
+valid_mask = descript_values.notnull()
+if valid_mask.sum() == 0:
+    raise ValueError("No valid SMILES found. Check your input file.")
+
+desc_df = pd.DataFrame([v for v in descript_values if v is not None],
+                       columns=descriptor_list)
+desc_df['COMPOUND ID'] = data_df.loc[valid_mask, 'COMPOUND ID'].values
+
+# Merge with docking scores
+data = pd.merge(desc_df, data_df.loc[valid_mask, ['COMPOUND ID','BINDING SCORE']], on='COMPOUND ID')
+
+print(f"Proceeding with {len(data)} valid compounds.")
+
+# --------------------------
+# Step 2: Preprocessing
+# --------------------------
+X = data.drop(columns=["COMPOUND ID", "BINDING SCORE"])
+y = data["BINDING SCORE"]
+
+# Remove NaN and constant columns
+X = X.dropna(axis=1)
+X = X.loc[:, (X != X.iloc[0]).any()]
+
+# Remove highly correlated descriptors (r > 0.9)
+corr_matrix = X.corr().abs()
+upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+to_drop = [col for col in upper.columns if any(upper[col] > 0.9)]
+X = X.drop(columns=to_drop)
+
+# --------------------------
+# Step 3: Select top 20 descriptors
+# --------------------------
+rf_temp = RandomForestRegressor(n_estimators=500, random_state=42)
+rf_temp.fit(X, y)
+importances = pd.Series(rf_temp.feature_importances_, index=X.columns)
+top_descriptors = importances.sort_values(ascending=False).head(20).index.tolist()
+X_top = X[top_descriptors]
+
+# Standardize features
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X_top)
+
+# --------------------------
+# Step 4: Train/Test Split
+# --------------------------
+X_train, X_test, y_train, y_test = train_test_split(
+    X_scaled, y, test_size=0.2, random_state=42
+)
+
+# --------------------------
+# Step 5: Build QSAR Model
+# --------------------------
+model = RandomForestRegressor(n_estimators=500, random_state=42)
+model.fit(X_train, y_train)
+
+# --------------------------
+# Step 6: Evaluate Model
+# --------------------------
+y_pred = model.predict(X_test)
+r2 = r2_score(y_test, y_pred)
+mse = mean_squared_error(y_test, y_pred) # Calculate MSE first
+rmse = np.sqrt(mse) # Then take the square root for RMSE
+print(f"R²: {r2:.3f}, RMSE: {rmse:.3f}")
+
+cv_scores = cross_val_score(model, X_scaled, y, cv=5, scoring='r2')
+print(f"5-fold CV R²: {cv_scores.mean():.3f} ± {cv_scores.std():.3f}")
+
+# --------------------------
+# Step 7: Predict & Rank Compounds
+# --------------------------
+data["Predicted_Score"] = model.predict(X_scaled)
+ranked = data.sort_values("Predicted_Score")
+ranked.to_csv("ranked_leads.csv", index=False)
+
+print("Top 10 predicted lead compounds:")
+print(ranked[["COMPOUND ID", "Predicted_Score"]].head(20))
